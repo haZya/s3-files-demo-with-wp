@@ -25,23 +25,45 @@ export class S3FilesStack extends Stack {
 
     const { vpc } = props;
 
-    this.s3FilesBucket = new Bucket(this, 'AppFilesBucket', {
+    this.s3FilesBucket = this.createS3FilesBucket();
+
+    const s3FilesBucketRole = this.createS3FilesBucketRole();
+
+    this.s3FilesFileSystem = this.createS3FilesFileSystem(s3FilesBucketRole);
+
+    this.s3FilesAccessPoint = this.createS3FilesAccessPoint();
+
+    this.s3FilesMountTargets = this.createMountTargets(vpc);
+  }
+
+  /**
+   * Creates the S3 bucket that backs the S3 Files file system.
+   */
+  private createS3FilesBucket() {
+    return new Bucket(this, 'AppFilesBucket', {
       versioned: true,
       blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
       removalPolicy: RemovalPolicy.DESTROY, // Keep `RETAIN` in prod.
       autoDeleteObjects: true, // Keep `false` in prod.
     });
+  }
 
-    const mountTargetSecurityGroup = this.createMountTargetSecurityGroup(vpc);
-    const s3FilesBucketRole = this.createS3FilesBucketRole();
-
-    this.s3FilesFileSystem = new CfnS3FileSystem(this, 'S3FileSystem', {
+  /**
+   * Creates the S3 Files file system backed by the app files bucket.
+   */
+  private createS3FilesFileSystem(s3FilesBucketRole: Role) {
+    return new CfnS3FileSystem(this, 'S3FileSystem', {
       bucket: this.s3FilesBucket.bucketArn,
       roleArn: s3FilesBucketRole.roleArn,
       acceptBucketWarning: true,
     });
+  }
 
-    this.s3FilesAccessPoint = new CfnS3AccessPoint(this, 'S3FilesAccessPoint', {
+  /**
+   * Creates the access point used by workloads to mount the WordPress content directory.
+   */
+  private createS3FilesAccessPoint() {
+    return new CfnS3AccessPoint(this, 'S3FilesAccessPoint', {
       fileSystemId: this.s3FilesFileSystem.attrFileSystemId,
       posixUser: { gid: '1001', uid: '1001' },
       rootDirectory: {
@@ -49,31 +71,6 @@ export class S3FilesStack extends Stack {
         creationPermissions: { ownerGid: '1001', ownerUid: '1001', permissions: '755' },
       },
     });
-
-    const mountTargetSubnets = vpc.selectSubnets({ subnetType: SubnetType.PRIVATE_WITH_EGRESS, onePerAz: true }).subnets;
-
-    this.s3FilesMountTargets = mountTargetSubnets.map((subnet, index) => {
-      return new CfnS3MountTarget(this, `S3FilesMountTarget${index + 1}`, {
-        fileSystemId: this.s3FilesFileSystem.attrFileSystemId,
-        subnetId: subnet.subnetId,
-        securityGroups: [mountTargetSecurityGroup.securityGroupId],
-      });
-    });
-  }
-
-  /**
-   * Creates the security group used by the S3 Files mount targets and allows
-   * NFS traffic from private workloads inside the VPC.
-   */
-  private createMountTargetSecurityGroup(vpc: IVpc) {
-    const mountTargetSecurityGroup = new SecurityGroup(this, 'S3FilesMountTargetSg', {
-      description: 'S3 Files mount target SG',
-      vpc,
-    });
-
-    mountTargetSecurityGroup.addIngressRule(Peer.ipv4(vpc.vpcCidrBlock), Port.tcp(2049), 'Allow NFS from VPC');
-
-    return mountTargetSecurityGroup;
   }
 
   /**
@@ -152,5 +149,29 @@ export class S3FilesStack extends Stack {
     }));
 
     return s3FilesBucketRole;
+  }
+
+
+  /**
+   * Creates the security group used by the S3 Files mount targets and allows
+   * NFS traffic from private workloads inside the VPC.
+   */
+  private createMountTargets(vpc: IVpc) {
+    const mountTargetSecurityGroup = new SecurityGroup(this, 'S3FilesMountTargetSg', {
+      description: 'S3 Files mount target SG',
+      vpc,
+    });
+
+    mountTargetSecurityGroup.addIngressRule(Peer.ipv4(vpc.vpcCidrBlock), Port.tcp(2049), 'Allow NFS from VPC');
+
+    const mountTargetSubnets = vpc.selectSubnets({ subnetType: SubnetType.PRIVATE_WITH_EGRESS, onePerAz: true }).subnets;
+
+    return mountTargetSubnets.map((subnet, index) => {
+      return new CfnS3MountTarget(this, `S3FilesMountTarget${index + 1}`, {
+        fileSystemId: this.s3FilesFileSystem.attrFileSystemId,
+        subnetId: subnet.subnetId,
+        securityGroups: [mountTargetSecurityGroup.securityGroupId],
+      });
+    });
   }
 }
